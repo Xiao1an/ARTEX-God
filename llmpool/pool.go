@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"iter"
 	"log"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"github.com/Autumn-27/artex/llmerrors"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -31,8 +31,14 @@ type Member struct {
 	Rank int
 	// WindowTokens is the profile's context window in tokens. A member whose
 	// window can't hold the request is skipped rather than made to fail on it.
-	WindowTokens int
-	Prov         llm.Provider
+	WindowTokens  int
+	Prov          llm.Provider
+	RetryAttempts int
+	RetryInterval time.Duration
+	// Rules is this member's resolved per-profile error policy (already overlaid
+	// on the global rules by the caller). Empty = fall back to the pool's global
+	// rules, so a profile without its own rules behaves exactly as before.
+	Rules []llmerrors.Rule
 }
 
 // RankActive is the Rank the caller gives the chain head (the active profile, or
@@ -49,19 +55,24 @@ type Pool struct {
 	members []*Member // in chain order (active first, then priority DESC)
 	health  *Registry
 	rr      atomic.Uint64 // rotates the starting point within an equal-priority group
+	rules   []llmerrors.Rule
 }
 
 // New builds a Pool over members (already in chain order). Returns nil when the
 // chain is empty. A single-member chain is still a valid Pool — it just behaves
 // exactly like the bare provider.
 func New(members []*Member, health *Registry) *Pool {
+	return NewWithPolicy(members, health, nil)
+}
+
+func NewWithPolicy(members []*Member, health *Registry, rules []llmerrors.Rule) *Pool {
 	if len(members) == 0 {
 		return nil
 	}
 	if health == nil {
 		health = NewRegistry(nil, nil)
 	}
-	return &Pool{members: members, health: health}
+	return &Pool{members: members, health: health, rules: append([]llmerrors.Rule(nil), rules...)}
 }
 
 // Members returns the chain in order (read-only).
@@ -84,27 +95,66 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var lastErr error
 		for i, m := range order {
-			emitted := false
 			var failed error
-			for ev, err := range m.Prov.Stream(ctx, req) {
-				if err != nil && !emitted && shouldFailover(ctx, err) {
-					failed = err
-					break // safe window: nothing reached the caller yet
+			var decision llmerrors.Decision
+			retries, backoff := memberRetryPolicy(m)
+			for attempt := 0; ; attempt++ {
+				emitted, retry := false, false
+				failed, decision = nil, llmerrors.Decision{}
+				for ev, err := range m.Prov.Stream(ctx, req) {
+					if err != nil && !emitted {
+						decision = llmerrors.Decide(memberRules(m, p.rules), err)
+						if decision.Found {
+							switch decision.Action {
+							case llmerrors.ActionRetry:
+								if attempt < retries && ctx.Err() == nil {
+									retry = true
+									failed = err
+									break
+								}
+								failed = err // retries exhausted: fall over
+							case llmerrors.ActionFailover:
+								failed = err
+							case llmerrors.ActionReject:
+								yield(llm.StreamEvent{}, err)
+								return
+							}
+						} else if shouldFailover(ctx, err) {
+							failed = err
+						} else {
+							yield(ev, err)
+							return
+						}
+						break
+					}
+					emitted = true
+					if !yield(ev, err) {
+						return
+					}
+					if err != nil {
+						return
+					}
 				}
-				emitted = true
-				if !yield(ev, err) {
-					return // caller stopped consuming (cancel / early exit)
+				if retry {
+					d := backoff(attempt)
+					log.Printf("[llmpool] 配置 %q(%s) %v 后同配置重试 (%d/%d): %s", m.Name, m.Model, d, attempt+1, retries, trimErr(failed))
+					if sleepContext(ctx, d) {
+						yield(llm.StreamEvent{}, ctx.Err())
+						return
+					}
+					continue
 				}
-				if err != nil {
-					return // terminal error already handed to the caller
+				if failed == nil {
+					p.health.Pass(m.ID)
+					return
 				}
-			}
-			if failed == nil {
-				p.health.Pass(m.ID) // completed (or failed in a non-failover way)
-				return
+				break
 			}
 			lastErr = failed
 			hard := isHardFailure(failed)
+			if decision.Found {
+				hard = decision.Hard
+			}
 			if p.health.Trip(m.ID, trimErr(failed), hard) {
 				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
 			}
@@ -131,19 +181,43 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	order := p.order(req)
 	var lastErr error
 	for i, m := range order {
-		msg, sr, usage, err := m.Prov.Complete(ctx, req)
-		if err == nil {
-			p.health.Pass(m.ID)
-			return msg, sr, usage, nil
-		}
-		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
-			return llm.Message{}, "", llm.Usage{}, err
+		var err error
+		var decision llmerrors.Decision
+		retries, backoff := memberRetryPolicy(m)
+		for attempt := 0; ; attempt++ {
+			msg, sr, usage, callErr := m.Prov.Complete(ctx, req)
+			if callErr == nil {
+				p.health.Pass(m.ID)
+				return msg, sr, usage, nil
+			}
+			err = callErr
+			decision = llmerrors.Decide(memberRules(m, p.rules), err)
+			if decision.Found && decision.Action == llmerrors.ActionRetry && attempt < retries && ctx.Err() == nil {
+				d := backoff(attempt)
+				log.Printf("[llmpool] 配置 %q(%s) %v 后同配置重试 (%d/%d): %s", m.Name, m.Model, d, attempt+1, retries, trimErr(err))
+				if sleepContext(ctx, d) {
+					return llm.Message{}, "", llm.Usage{}, ctx.Err()
+				}
+				continue
+			}
+			if decision.Found {
+				if decision.Action == llmerrors.ActionReject {
+					p.health.Pass(m.ID)
+					return llm.Message{}, "", llm.Usage{}, err
+				}
+				break // failover, or retry exhausted
+			}
+			if !shouldFailover(ctx, err) {
+				p.health.Pass(m.ID)
+				return llm.Message{}, "", llm.Usage{}, err
+			}
+			break
 		}
 		lastErr = err
 		hard := isHardFailure(err)
+		if decision.Found {
+			hard = decision.Hard
+		}
 		if p.health.Trip(m.ID, trimErr(err), hard) {
 			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
 		}
@@ -207,19 +281,50 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusRe pulls the HTTP status out of the SDK's error text, which is formatted
-// as "<prefix>: status <code>: <body>" (norma/llm/retry.go). The SDK exposes no
-// typed error, so the string is what we have.
-var statusRe = regexp.MustCompile(`status (\d{3})`)
-
 // statusOf returns the HTTP status carried by err, or 0 if it isn't one.
-func statusOf(err error) int {
-	m := statusRe.FindStringSubmatch(err.Error())
-	if m == nil {
-		return 0
+// memberRules returns the member's own error rules if it has any, otherwise the
+// pool's global rules. (A member's rules are already overlaid on global by the
+// caller, so this is a simple pick, not a merge.)
+func memberRules(m *Member, global []llmerrors.Rule) []llmerrors.Rule {
+	if len(m.Rules) > 0 {
+		return m.Rules
 	}
-	code, _ := strconv.Atoi(m[1])
-	return code
+	return global
+}
+
+func statusOf(err error) int {
+	return llmerrors.StatusOf(err)
+}
+
+func memberRetryPolicy(m *Member) (int, func(int) time.Duration) {
+	retries := m.RetryAttempts
+	if retries == 0 {
+		retries = 2
+	}
+	if retries < 0 {
+		retries = 0
+	}
+	return retries, func(attempt int) time.Duration {
+		if m.RetryInterval > 0 {
+			return m.RetryInterval
+		}
+		d := 500 * time.Millisecond * time.Duration(1<<min(attempt, 3))
+		if d > 4*time.Second {
+			return 4 * time.Second
+		}
+		return d
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // shouldFailover reports whether err justifies trying the next profile.

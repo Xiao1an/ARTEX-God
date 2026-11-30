@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/llmerrors"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -107,6 +108,65 @@ func TestFailoverOnNoCredit(t *testing.T) {
 	}
 	if a.calls != 1 || b.calls != 1 {
 		t.Fatalf("calls: a=%d b=%d, want 1/1", a.calls, b.calls)
+	}
+}
+
+func TestCustom402RetriesSameMemberBeforeFailover(t *testing.T) {
+	a := &fakeProv{name: "a", errs: []error{fmt.Errorf("status 402: empty account"), nil}}
+	b := okProv("b", "fallback")
+	am := member(1, "a", 10, a)
+	am.RetryAttempts = 1
+	am.RetryInterval = time.Nanosecond
+	p := NewWithPolicy(
+		[]*Member{am, member(2, "b", 5, b)},
+		NewRegistry(nil, nil),
+		[]llmerrors.Rule{{Status: "402", Action: llmerrors.ActionRetry}},
+	)
+
+	if _, err := drain(p.Stream(context.Background(), llm.CompletionRequest{})); err != nil {
+		t.Fatalf("same member recovery failed: %v", err)
+	}
+	if a.calls != 2 || b.calls != 0 {
+		t.Fatalf("calls a/b=%d/%d, want 2/0", a.calls, b.calls)
+	}
+}
+
+// A member's own Rules must override the pool's global rules. The pool globally
+// hard-trips 402; member "a" carries a per-profile 402→failover (soft), so a 402
+// there should fail over to "b" WITHOUT opening a's breaker — "the no-credit key"
+// gets treated per account, exactly what issue #3 asked for.
+func TestMemberRulesOverrideGlobal(t *testing.T) {
+	a, b := failProv("a", 402), okProv("b", "fallback")
+	reg := NewRegistry(nil, nil)
+	am := member(1, "a", 10, a)
+	am.Rules = []llmerrors.Rule{{Status: "402", Action: llmerrors.ActionFailover, Hard: false}}
+	p := NewWithPolicy(
+		[]*Member{am, member(2, "b", 5, b)}, reg,
+		[]llmerrors.Rule{{Status: "402", Action: llmerrors.ActionFailover, Hard: true}}, // global: hard-trip
+	)
+
+	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil || got != "fallback" {
+		t.Fatalf("got %q / %v, want fallback / nil", got, err)
+	}
+	if reg.IsOpen(1) {
+		t.Fatal("member's soft 402 rule should have overridden the global hard-trip")
+	}
+}
+
+func TestCustomRejectDoesNotTripOrFailover(t *testing.T) {
+	a, b := failProv("a", 429), okProv("b", "fallback")
+	reg := NewRegistry(nil, nil)
+	p := NewWithPolicy(
+		[]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg,
+		[]llmerrors.Rule{{Status: "429", Action: llmerrors.ActionReject}},
+	)
+
+	if _, err := drain(p.Stream(context.Background(), llm.CompletionRequest{})); err == nil {
+		t.Fatal("custom reject should surface the original error")
+	}
+	if a.calls != 1 || b.calls != 0 || reg.Get(1).Fails != 0 {
+		t.Fatalf("reject changed pool state: calls=%d/%d health=%+v", a.calls, b.calls, reg.Get(1))
 	}
 }
 

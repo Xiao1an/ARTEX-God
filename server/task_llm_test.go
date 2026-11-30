@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmerrors"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -487,6 +488,37 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	}
 	if len(events) == 0 || events[len(events)-1].Text != "ok" {
 		t.Fatalf("recovered stream missing its committed output: %+v", events)
+	}
+}
+
+func TestTaskLLMStreamCustom402RetriesBeforeAdvancingChain(t *testing.T) {
+	provider := &flakyThenOKProvider{
+		failCount: 1,
+		failErr:   errors.New("openai: status 402: account has no balance"),
+		okEvents:  []llm.StreamEvent{{Type: llm.SETextDelta, Text: "ok"}},
+	}
+	exhausted := 0
+	hooks := taskLLMStreamHooks{
+		current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{
+				profileID:  11,
+				provider:   provider,
+				retry:      agent.RetryConfig{StreamAttempts: 1, StreamInterval: time.Nanosecond},
+				errorRules: []llmerrors.Rule{{Status: "402", Action: llmerrors.ActionRetry}},
+			}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			exhausted++
+			return db.TaskLLMTransition{}, nil
+		},
+	}
+
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	if err != nil || len(events) == 0 || events[len(events)-1].Text != "ok" {
+		t.Fatalf("custom 402 retry did not recover: events=%+v err=%v", events, err)
+	}
+	if provider.calls != 2 || exhausted != 0 {
+		t.Fatalf("calls=%d exhausted=%d, want 2/0", provider.calls, exhausted)
 	}
 }
 

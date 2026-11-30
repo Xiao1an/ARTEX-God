@@ -14,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmerrors"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
@@ -92,7 +93,8 @@ type taskLLMSelection struct {
 	provider  llm.Provider
 	// retry 是这次选中的配置解析出来的重试参数(profile 覆盖 → 全局策略 → 内置默认)。
 	// 同 provider 安全窗口重试按它走,所以换了 profile 就换一套重试节奏。
-	retry agent.RetryConfig
+	retry      agent.RetryConfig
+	errorRules []llmerrors.Rule
 }
 
 type taskLLMStreamHooks struct {
@@ -122,6 +124,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	sel.errorRules = r.s.retryPolicy().ErrorRules
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
@@ -134,6 +137,14 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
+		}
+		// Overlay the active profile's own error rules on the global ones, so a
+		// per-profile 402→failover takes effect on the task path too. Falls back
+		// to the global rules when the profile carries none.
+		if p, err := r.s.m.pg.ProfileByID(sel.profileID); err == nil && p != nil {
+			if rules := r.s.profileErrorRules(p); rules != nil {
+				sel.errorRules = rules
+			}
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
@@ -252,7 +263,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			if callErr != nil && ctx.Err() == nil &&
-				attempt < retries && isRetryableStreamError(callErr) {
+				attempt < retries && isRetryableStreamErrorWithRules(callErr, selection.errorRules) {
 				backoff := backoffOf(attempt)
 				log.Printf("[task-llm] task %s 非流式调用失败,%v 后同 provider 重试 (%d/%d): %v",
 					taskID, backoff, attempt+1, retries, callErr)
@@ -267,7 +278,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			return msg, sr, usage, nil
 		}
 		// profileID=0: 显式链已被清空;非额度错误:透传。二者都不改任务 failover 状态。
-		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+		if selection.profileID == 0 || !shouldTaskFailover(callErr, selection.errorRules) {
 			return llm.Message{}, "", llm.Usage{}, callErr
 		}
 		transition, markErr := hooks.exhaust(selection, callErr)
@@ -326,7 +337,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					}
 				}
 				if streamErr != nil && !committed && ctx.Err() == nil &&
-					attempt < retries && isRetryableStreamError(streamErr) {
+					attempt < retries && isRetryableStreamErrorWithRules(streamErr, selection.errorRules) {
 					backoff := backoffOf(attempt)
 					log.Printf("[task-llm] task %s 提交前流失败,%v 后同 provider 重试 (%d/%d): %v",
 						taskID, backoff, attempt+1, retries, streamErr)
@@ -348,7 +359,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
-			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
+			if selection.profileID == 0 || !shouldTaskFailover(streamErr, selection.errorRules) {
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
@@ -429,8 +440,15 @@ func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int
 //   - 上下文过长:相同请求重放也没用,交给 harness 的 reactive 压缩兜底
 //   - 4xx 确定性拒绝(400/401/403/404/422):到哪个 provider 都一样会失败
 func isRetryableStreamError(err error) bool {
+	return isRetryableStreamErrorWithRules(err, nil)
+}
+
+func isRetryableStreamErrorWithRules(err error, rules []llmerrors.Rule) bool {
 	if err == nil {
 		return false
+	}
+	if d := llmerrors.Decide(rules, err); d.Found {
+		return d.Action == llmerrors.ActionRetry
 	}
 	if isQuotaExhaustedError(err) {
 		return false
@@ -449,6 +467,16 @@ func isRetryableStreamError(err error) bool {
 	// 其余(传输 reset/EOF/timeout、408/429/5xx、流内 error 事件如 anthropic
 	// overloaded_error 等)一律视为瞬时,允许重试。
 	return true
+}
+
+func shouldTaskFailover(err error, rules []llmerrors.Rule) bool {
+	if err == nil {
+		return false
+	}
+	if d := llmerrors.Decide(rules, err); d.Found {
+		return d.Action == llmerrors.ActionRetry || d.Action == llmerrors.ActionFailover
+	}
+	return isQuotaExhaustedError(err)
 }
 
 // CompactionWindow mirrors current()'s precedence so the context window always

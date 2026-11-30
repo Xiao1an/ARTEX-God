@@ -1858,7 +1858,7 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetLLMRetryPolicy(pol); err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 400, err.Error())
 		return
 	}
 	s.applyRetryPolicy()

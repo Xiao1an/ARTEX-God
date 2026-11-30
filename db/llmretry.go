@@ -3,6 +3,8 @@ package db
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/Autumn-27/artex/llmerrors"
 )
 
 // LLM 重试策略：五层重试的「次数 + 间隔」全局配置，见 docs/LLM重试设计.md。
@@ -91,6 +93,9 @@ type LLMRetryPolicy struct {
 	Breaker RetryRule `json:"breaker"`
 	// Intent：worker 以 model_error 收场后的整条意图重跑。默认 2 次、固定 3s。
 	Intent RetryRule `json:"intent"`
+	// ErrorRules overrides the built-in HTTP status classification. An empty
+	// slice preserves the historical behavior exactly.
+	ErrorRules []llmerrors.Rule `json:"error_rules,omitempty"`
 }
 
 // Clamped returns the policy with every rule clamped.
@@ -98,6 +103,16 @@ func (p LLMRetryPolicy) Clamped() LLMRetryPolicy {
 	p.Connect, p.Empty, p.Stream = p.Connect.Clamped(), p.Empty.Clamped(), p.Stream.Clamped()
 	p.Breaker, p.Intent = p.Breaker.Clamped(), p.Intent.Clamped()
 	return p
+}
+
+func (p LLMRetryPolicy) Validated() (LLMRetryPolicy, error) {
+	p = p.Clamped()
+	rules, err := llmerrors.Normalize(p.ErrorRules)
+	if err != nil {
+		return LLMRetryPolicy{}, err
+	}
+	p.ErrorRules = rules
+	return p, nil
 }
 
 // LLMRetryPolicy reads the global retry policy. A missing or unparseable value
@@ -114,12 +129,20 @@ func (d *DB) LLMRetryPolicy() LLMRetryPolicy {
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return LLMRetryPolicy{}
 	}
-	return p.Clamped()
+	p, err = p.Validated()
+	if err != nil {
+		return LLMRetryPolicy{}
+	}
+	return p
 }
 
 // SetLLMRetryPolicy persists the global retry policy (values are clamped first).
 func (d *DB) SetLLMRetryPolicy(p LLMRetryPolicy) error {
-	raw, err := json.Marshal(p.Clamped())
+	p, err := p.Validated()
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}

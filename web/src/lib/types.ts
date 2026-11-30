@@ -1072,6 +1072,7 @@ export interface LLMRetryOverride {
   connect: LLMRetryRule; // 建连重试：连接重置/超时/429/5xx，流开始前
   empty: LLMRetryRule; // 空响应重试：完成但没有任何内容（仅 openai 格式）
   stream: LLMRetryRule; // 同 provider 安全窗口重试：未交付输出前的断流重放
+  error_rules?: LLMErrorRule[]; // 本配置的错误规则：留空=沿用全局，否则按状态码覆盖全局
 }
 
 // 全局策略 = 上面三层的默认值 + 两层只有全局的：
@@ -1080,6 +1081,14 @@ export interface LLMRetryOverride {
 export interface LLMRetryPolicy extends LLMRetryOverride {
   breaker: LLMRetryRule;
   intent: LLMRetryRule;
+  error_rules: LLMErrorRule[];
+}
+
+export type LLMErrorAction = "retry_same" | "failover" | "reject";
+export interface LLMErrorRule {
+  status: string; // 精确状态码（402）或状态码族（4xx / 5xx）
+  action: LLMErrorAction;
+  hard_failure: boolean;
 }
 
 // ---- LLM 轮询（故障转移）----

@@ -403,6 +403,9 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     retry_empty_interval_ms   INTEGER NOT NULL DEFAULT 0,
     retry_stream_attempts     INTEGER NOT NULL DEFAULT 0,
     retry_stream_interval_ms  INTEGER NOT NULL DEFAULT 0,
+    -- 按配置的错误处理规则(llmerrors.Rule 数组,JSON)；覆盖全局 error_rules，
+    -- 空数组 '[]' = 沿用全局，旧配置行为不变。
+    retry_error_rules JSONB NOT NULL DEFAULT '[]',
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -447,6 +450,8 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_empty_attempts      INTE
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_empty_interval_ms   INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_stream_attempts     INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_stream_interval_ms  INTEGER NOT NULL DEFAULT 0;
+-- 按配置的错误处理规则(JSON 数组)；补旧库。默认 '[]' = 沿用全局，旧配置无感。
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_error_rules JSONB NOT NULL DEFAULT '[]';
 -- 同 format：先删再建，保证每次启动幂等。次数下限 -1(关闭)，间隔不能为负。
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_retry_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_retry_check CHECK (

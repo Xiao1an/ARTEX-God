@@ -11,25 +11,28 @@
 
 import * as React from "react";
 
-import { Loader2Icon, SaveIcon } from "lucide-react";
+import { Loader2Icon, PlusIcon, SaveIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
-import type { LLMRetryOverride, LLMRetryPolicy, LLMRetryRule } from "@/lib/types";
+import type { LLMErrorRule, LLMRetryOverride, LLMRetryPolicy, LLMRetryRule } from "@/lib/types";
 
 export const ZERO_RULE: LLMRetryRule = { attempts: 0, interval_ms: 0 };
 export const ZERO_OVERRIDE: LLMRetryOverride = {
   connect: ZERO_RULE,
   empty: ZERO_RULE,
   stream: ZERO_RULE,
+  error_rules: [],
 };
 const ZERO_POLICY: LLMRetryPolicy = {
   ...ZERO_OVERRIDE,
   breaker: ZERO_RULE,
   intent: ZERO_RULE,
+  error_rules: [],
 };
 
 type LayerMeta = {
@@ -81,7 +84,7 @@ export const RETRY_LAYERS = {
     trigger:
       "流已经建立（拿到 200）之后才出问题：连接中途断开、供应商 overloaded、流内的 429 / 5xx 错误事件——且一个 token 都还没交给调用方。",
     skips:
-      "额度耗尽（402 / insufficient_quota，交给轮询换配置）、上下文过长（413 / context length，交给压缩）、400 / 401 / 403 / 404 / 422 确定性拒绝，都不重试。",
+      "默认情况下，额度耗尽（402 / insufficient_quota）交给轮询换配置；下方可把 HTTP 状态码改为同配置重试。上下文过长和已交付输出后的断流仍不会强制重放。",
     desc: "在同一个配置上重放同一个请求。因为还没交付任何输出，重放不会重复模型输出或工具执行。",
     attemptsLabel: "重试次数",
     defAttempts: 2,
@@ -92,7 +95,7 @@ export const RETRY_LAYERS = {
     title: "轮询熔断",
     where: "本项目 · 进程级，全局一份",
     trigger:
-      "瞬时失败（429、5xx、网络错误）连续累计到阈值时熔断；余额不足（402）、密钥失效（401 / 403）、模型不存在（404）这类确定性失败不看阈值，第一次就熔断。",
+      "默认：瞬时失败（429、5xx、网络错误）连续累计到阈值时熔断；402、401 / 403、404 第一次就熔断。下方错误规则可覆盖 HTTP 状态码的动作与硬熔断属性。",
     skips: "成功一次即清零，所以偶尔抽风的配置不会被慢慢攒到熔断。",
     desc: "熔断后进入冷却，冷却期内轮询直接跳过这个配置。状态落库，重启不丢。",
     attemptsLabel: "连续失败几次熔断",
@@ -257,6 +260,111 @@ export function ProfileRetryFields({
           />
         </div>
       ))}
+      <div className="border-t pt-3">
+        <div className="mb-2 grid gap-0.5">
+          <Label className="text-sm">本配置错误规则</Label>
+          <p className="text-muted-foreground text-xs">
+            留空 = 沿用「重试与退避」里的全局错误规则。此处按状态码覆盖全局：例如网关只给这个配置轮换了会 402
+            的号，可单独加一条 402「同配置重试/立即切换」而不动其它配置。
+          </p>
+        </div>
+        <ErrorRulesEditor
+          value={value.error_rules ?? []}
+          onChange={(error_rules) => onChange({ ...value, error_rules })}
+        />
+      </div>
+    </div>
+  );
+}
+
+const ACTION_LABELS = {
+  retry_same: "同配置重试，耗尽后切换",
+  failover: "立即切换下一配置",
+  reject: "直接报错",
+} as const;
+
+function ErrorRulesEditor({ value, onChange }: { value: LLMErrorRule[]; onChange: (v: LLMErrorRule[]) => void }) {
+  const update = (index: number, patch: Partial<LLMErrorRule>) =>
+    onChange(value.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)));
+  return (
+    <div className="grid gap-3 rounded-lg border p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="grid gap-1">
+          <Label className="text-sm">错误处理规则</Label>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            按 HTTP 状态码覆盖内置行为，支持精确码（如 402）或状态码族（如 5xx），精确码优先。
+            “同配置重试”使用上方安全窗口的次数和间隔，耗尽后再切换。未添加的状态码保持现有默认行为。
+          </p>
+          <p className="text-muted-foreground text-xs">
+            默认：401/402/403/404 立即切换并硬熔断；408/429/5xx 切换并按连续失败阈值熔断；400/413/422 直接报错。
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={value.length >= 32}
+          onClick={() => onChange([...value, { status: "402", action: "retry_same", hard_failure: false }])}
+        >
+          <PlusIcon /> 添加规则
+        </Button>
+      </div>
+
+      {value.length === 0 ? (
+        <div className="rounded-md border border-dashed p-4 text-center text-muted-foreground text-xs">
+          当前使用全部内置规则。若网关会轮换多个账号，可添加 402 并选择“同配置重试”。
+        </div>
+      ) : (
+        <div className="grid gap-2">
+          {value.map((rule, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: compact settings rows have no persisted identity.
+            <div key={index} className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 p-2">
+              <Input
+                aria-label={`第 ${index + 1} 条状态码`}
+                className="w-24"
+                maxLength={3}
+                placeholder="402 / 5xx"
+                value={rule.status}
+                onChange={(e) => update(index, { status: e.target.value.trim() })}
+              />
+              <select
+                aria-label={`第 ${index + 1} 条处理动作`}
+                className="h-9 min-w-52 rounded-md border border-input bg-background px-3 text-sm shadow-xs"
+                value={rule.action}
+                onChange={(e) => update(index, { action: e.target.value as LLMErrorRule["action"] })}
+              >
+                {Object.entries(ACTION_LABELS).map(([action, label]) => (
+                  <option key={action} value={action}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-2 text-xs">
+                <Checkbox
+                  aria-label={`第 ${index + 1} 条首次失败立即熔断`}
+                  checked={rule.hard_failure}
+                  disabled={rule.action === "reject"}
+                  onCheckedChange={(checked) => update(index, { hard_failure: checked === true })}
+                />
+                首次失败立即熔断
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="ml-auto"
+                aria-label={`删除第 ${index + 1} 条规则`}
+                onClick={() => onChange(value.filter((_, i) => i !== index))}
+              >
+                <Trash2Icon />
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="text-muted-foreground text-xs">
+        用户取消、请求超时和已经交付输出后的断流始终不会被这些规则强制重放。
+      </p>
     </div>
   );
 }
@@ -271,7 +379,7 @@ export function RetryPolicyPanel() {
     setLoading(true);
     try {
       const p = await api.llmRetryPolicy();
-      setPolicy({ ...ZERO_POLICY, ...p });
+      setPolicy({ ...ZERO_POLICY, ...p, error_rules: p.error_rules ?? [] });
     } catch (e) {
       toast.error(`读取重试策略失败：${(e as Error).message}`);
     } finally {
@@ -289,7 +397,7 @@ export function RetryPolicyPanel() {
     try {
       // 后端会把越界值夹回区间并回传，直接用回传值刷新，所见即所存。
       const saved = await api.saveLLMRetryPolicy(policy);
-      setPolicy({ ...ZERO_POLICY, ...saved });
+      setPolicy({ ...ZERO_POLICY, ...saved, error_rules: saved.error_rules ?? [] });
       toast.success("已保存，即时生效（正在跑的这一轮调用仍用旧参数）");
     } catch (e) {
       toast.error(`保存失败：${(e as Error).message}`);
@@ -324,6 +432,11 @@ export function RetryPolicyPanel() {
           <RetryRuleFields key={k} layer={k} idPrefix="gl" value={policy[k]} onChange={set(k)} />
         ))}
       </div>
+
+      <ErrorRulesEditor
+        value={policy.error_rules}
+        onChange={(error_rules) => setPolicy((p) => ({ ...p, error_rules }))}
+      />
 
       <div className="flex gap-2">
         <Button onClick={save} disabled={saving}>
