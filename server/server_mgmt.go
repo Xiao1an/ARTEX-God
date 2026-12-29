@@ -1536,7 +1536,11 @@ func skillRelPath(file string) (string, string) {
 	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
-	return clean, ""
+	// 5. The path crosses the API boundary, so return it slash-separated: on Windows
+	//    Clean yields `scripts\run.py`, which the frontend (splits on "/") and the zip
+	//    entries (always "/") would treat as one flat file name. Callers that touch
+	//    the disk pass it through filepath.Join, which accepts "/" on every OS.
+	return filepath.ToSlash(clean), ""
 }
 
 // walkSkillFiles returns all files under root (relative to root), sorted,
@@ -1555,9 +1559,9 @@ func walkSkillFiles(root string) ([]string, error) {
 			return nil
 		}
 		if d.IsDir() {
-			entries = append(entries, rel+"/")
+			entries = append(entries, filepath.ToSlash(rel)+"/")
 		} else {
-			entries = append(entries, rel)
+			entries = append(entries, filepath.ToSlash(rel))
 		}
 		return nil
 	})
