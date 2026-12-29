@@ -228,8 +228,27 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 }
 ```
 
-**LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」页填写。
-可选：`ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`。
+**LLM**：推荐在 UI 的「系统 → LLM 配置」页直接管理（支持多配置故障转移与独立重试策略）；也可以在首次部署时通过环境变量配置（**优先级：UI 保存的配置 > 环境变量**，库里尚未配置激活的 LLM 时才会读取环境变量）。
+
+OpenAI 兼容接口示例（`ARTEX_LLM_BASE_URL` 写到 `/v1` 为止，后端自动拼接 `/chat/completions` 或 `/responses`）：
+
+```bash
+export ARTEX_LLM_PROVIDER="openai"                 # 可选: anthropic | openai | openai-responses（留空按 API Key 自动推断）
+export ARTEX_LLM_BASE_URL="https://api.example.com/v1"
+export OPENAI_API_KEY="sk-your-api-key"
+export ARTEX_LLM_MODEL="your-model-id"             # 可选，默认 gpt-4o（openai-responses 默认 gpt-5）
+# export ARTEX_LLM_PROXY="http://127.0.0.1:7890"   # 可选，支持 http/https/socks5
+# export ARTEX_LLM_STREAM="false"                  # 可选，默认 true；设为 false/0/off 改走非流式
+```
+
+Anthropic 兼容接口示例（`ARTEX_LLM_BASE_URL` 写到服务根地址为止，后端自动拼接 `/v1/messages`）：
+
+```bash
+export ARTEX_LLM_PROVIDER="anthropic"
+export ARTEX_LLM_BASE_URL="https://api.example.com"
+export ANTHROPIC_API_KEY="sk-ant-your-api-key"
+export ARTEX_LLM_MODEL="claude-opus-4-8"
+```
 
 **并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
 
